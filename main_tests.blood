@@ -15,7 +15,80 @@ test "formats mebibytes with one decimal" {
     assert format_mb(500000) == "0.4"
 }
 
-test "scan sizes bundles and flags duplicate names across roots" {
+test "parses XML plist strings, entities, and AudioComponents vendor" {
+    let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Fresh Air &amp; Friends</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1.7</string>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>name</key>
+            <string>Slate Digital: Fresh Air</string>
+            <key>manufacturer</key>
+            <string>SlDg</string>
+        </dict>
+    </array>
+    <key>CFBundleIdentifier</key>
+    <string>com.slatedigital.freshair</string>
+</dict>
+</plist>
+"""
+    assert plist_string(plist, "CFBundleName") == .Some("Fresh Air & Friends")
+    assert plist_string(plist, "CFBundleShortVersionString") == .Some("1.1.7")
+    assert plist_string(plist, "Missing") == .None
+    assert audio_component_vendor(plist) == .Some("Slate Digital")
+    assert vendor_from_identifier("com.slatedigital.freshair") == .Some("slatedigital")
+    assert vendor_from_identifier("com.BEATSURFING.RNBOAudioPlugin") == .Some("BEATSURFING")
+}
+
+test "cleans vendor names from copyright strings" {
+    assert clean_vendor("Copyright © 2026 Native Instruments") == "Native Instruments"
+    assert clean_vendor("Copyright (c) 2022, Valhalla DSP, LLC. All Rights Reserved.") == "Valhalla DSP, LLC"
+    assert clean_vendor("Copyright 2019 Ignite Amps") == "Ignite Amps"
+    assert clean_vendor("Copyright © 2026 - Minimal Audio") == "Minimal Audio"
+    assert clean_vendor("2.7.0, Copyright © 2001-2026 Native Instruments USA, Inc.") == "Native Instruments USA, Inc"
+    assert clean_vendor("2020 Slate Digital | All Rights Reserved") == "Slate Digital"
+    assert clean_vendor("Copyright Auburn Sounds, 2026") == "Auburn Sounds"
+    assert clean_vendor("STFU v1.0.0 Copyright 2021+ ZEEK") == "ZEEK"
+    assert clean_vendor("BC Flanger 3 VST3(Stereo) 3.6 by Blue Cat Audio (www.bluecataudio.com)") == "Blue Cat Audio"
+    assert clean_vendor("AIR Music Technology") == "AIR Music Technology"
+    assert clean_vendor("Saturation Knob 2.6.12 (c) 2025 Softube") == "Softube"
+    assert clean_vendor("Xfer Records ©2021") == "Xfer Records"
+    assert clean_vendor("") == ""
+}
+
+test "extracts moduleinfo vendor" {
+    let text = """
+    {
+      "Factory Info": { "Vendor": "W.A.Production", "URL": "x" },
+      "Classes": [],
+    }
+    """
+    assert moduleinfo_vendor(text) == .Some("W.A.Production")
+    assert moduleinfo_vendor("{}") == .None
+}
+
+test "reads architecture from Mach-O and universal headers" {
+    let thin_arm: Vec<u8> = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]
+    assert arch_from_header(thin_arm) == "arm64"
+    let thin_x86: Vec<u8> = [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]
+    assert arch_from_header(thin_x86) == "x86_64"
+    // fat header: 2 archs, arm64 then x86_64 (big-endian fields)
+    let fat: Vec<u8> = [
+        0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02,
+        0x01, 0x00, 0x00, 0x0c, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x01, 0x00, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert arch_from_header(fat) == "universal"
+    assert arch_from_header([0u8, 1, 2, 3, 4, 5, 6, 7]) == "unknown"
+}
+
+test "scan reads plist metadata and sizes bundles" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("plugscan")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -26,6 +99,26 @@ test "scan sizes bundles and flags duplicate names across roots" {
         std.sys.Fs.make_dir_all(nested)?
         std.sys.Fs.write(std.path.join(nested, "a.bin"), b"hello")?
         std.sys.Fs.write(std.path.join(bundle, "b.bin"), b"1234567")?
+        let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>A</string>
+    <key>CFBundleExecutable</key>
+    <string>A</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.3.4</string>
+    <key>AudioComponents</key>
+    <array><dict><key>name</key><string>Acme Audio: A</string></dict></array>
+</dict>
+</plist>
+"""
+        std.sys.Fs.write(std.path.join(nested, "Info.plist"), std.bytes.of_str(plist))?
+        let macos = std.path.join(nested, "MacOS")
+        std.sys.Fs.make_dir_all(macos)?
+        let thin_arm: Vec<u8> = [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]
+        std.sys.Fs.write(std.path.join(macos, "A"), thin_arm)?
         std.sys.Fs.make_dir_all(std.path.join(sys, "Ignored.folder"))?
         let other = std.path.join(user, "A.component")
         std.sys.Fs.make_dir_all(other)?
@@ -33,13 +126,20 @@ test "scan sizes bundles and flags duplicate names across roots" {
 
         let r = scan([sys, user])?
         assert r.bundles == 2
-        assert r.total_bytes == 13
+        assert r.total_bytes > 13
         assert r.duplicate_names == 1
         assert r.plugins[0].duplicate
         assert r.plugins[1].duplicate
+        // The full bundle (with plist + header) sorts above the bare stub.
+        assert r.plugins[0].vendor == "Acme Audio"
+        assert r.plugins[0].version == "2.3.4"
+        assert r.plugins[0].arch == "arm64"
+        assert r.plugins[1].vendor == "Unknown"
+        assert r.plugins[1].arch == "unknown"
         let json = std.json.encode(r)
         assert json.contains("\"bundles\":2")
         assert json.contains("\"duplicate\":true")
+        assert json.contains("\"vendor\":\"Acme Audio\"")
     }
 }
 
@@ -66,6 +166,8 @@ test "table renders plugins and totals" {
         let table = render_table(scan([root])?)
         assert table.contains("Thing.component")
         assert table.contains("AU")
+        assert table.contains("VENDOR")
+        assert table.contains("ARCH")
         assert table.contains("total: 1 bundles")
     }
 }

@@ -9,6 +9,9 @@ pub struct Plugin {
     pub files: u64,
     pub path: str,
     pub duplicate: bool,
+    pub vendor: str,
+    pub version: str,
+    pub arch: str,
 }
 
 /// Result of scanning a set of plug-in roots.
@@ -18,6 +21,13 @@ pub struct Report {
     pub total_bytes: u64,
     pub duplicate_names: u64,
     pub plugins: Vec<Plugin>,
+}
+
+/// Metadata read from a bundle's Info.plist and executable.
+pub struct BundleInfo {
+    pub vendor: str,
+    pub version: str,
+    pub arch: str,
 }
 
 /// `plugscan [-j] [ROOTS...]`: inventory audio plug-in bundles by size.
@@ -83,6 +93,384 @@ pub fn default_roots() -> Vec<str> needs { std.sys.Env } {
     roots
 }
 
+priv fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from >= s.len() {
+        return .None
+    }
+    let at = std.text.find_from(s, needle, from) catch { std.NotFound { .. } => std.u64.MAX }
+    if at == std.u64.MAX {
+        .None
+    } else {
+        .Some(at)
+    }
+}
+
+priv fn decode_xml_entities(s: str) -> str {
+    let out = s.clone()
+    out = out.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&apos;", "'")
+    out = out.replace("&#39;", "'")
+    out = out.replace("&amp;", "&")
+    out
+}
+
+/// String value of the first `<key>key</key>` in an XML plist, or `None` when absent.
+/// shortcut: XML plists only (all macOS plug-in bundles here use XML); add bplist parsing when needed.
+pub fn plist_string(plist: str, key: str) -> Option<str> {
+    let key_tag = "<key>${key}</key>"
+    let .Some(at) = find_from(plist, key_tag, 0) else { return .None }
+    let after = at + key_tag.len()
+    let .Some(lt) = find_from(plist, "<", after) else { return .None }
+    let .Some(tag_end) = find_from(plist, ">", lt) else { return .None }
+    let tag = plist[lt + 1 .. tag_end].trim()
+    if tag == "string" {
+        let .Some(close) = find_from(plist, "</string>", tag_end + 1) else { return .None }
+        return .Some(decode_xml_entities(plist[tag_end + 1 .. close].clone()))
+    }
+    if tag == "string/" || tag == "string /" {
+        return .Some("")
+    }
+    .None
+}
+
+/// Vendor from the first entry of an AU `AudioComponents` array (`"Vendor: Plug-in"`).
+pub fn audio_component_vendor(plist: str) -> Option<str> {
+    let .Some(key_at) = find_from(plist, "<key>AudioComponents</key>", 0) else { return .None }
+    let .Some(arr_at) = find_from(plist, "<array>", key_at) else { return .None }
+    let .Some(arr_end) = find_from(plist, "</array>", arr_at) else { return .None }
+    let .Some(dict_at) = find_from(plist, "<dict>", arr_at) else { return .None }
+    if dict_at > arr_end {
+        return .None
+    }
+    let .Some(dict_end) = find_from(plist, "</dict>", dict_at) else { return .None }
+    let dict = plist[dict_at .. dict_end].clone()
+    let .Some(nm) = plist_string(dict, "name") else { return .None }
+    let .Some(colon) = find_from(nm, ": ", 0) else { return .None }
+    let vendor = nm[0 .. colon].trim().clone()
+    if vendor.is_empty() {
+        return .None
+    }
+    .Some(vendor)
+}
+
+priv fn trim_vendor_punct(s: str) -> str {
+    std.text.trim_bytes(s, { c =>
+        c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ';' || c == ':'
+            || c == '-' || c == '|' || c == '.' || c == '+'
+    })
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0 .. s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_trailing_year(s: str) -> str {
+    let part = std.text.rsplit_once(s, ", ") catch { std.NotFound { .. } => return s.clone() }
+    let tail = trim_vendor_punct(part.after.trim())
+    if all_digits(tail) && tail.len() == 4 && !part.before.trim().is_empty() {
+        return part.before.trim().clone()
+    }
+    s.clone()
+}
+
+/// Clean a copyright / get-info string down to a vendor name.
+pub fn clean_vendor(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.is_empty() {
+        return ""
+    }
+    let low = std.text.lower(s)
+    if find_from(low, "copyright", 0) is .Some(at) {
+        s = s[at + 9 ..].clone()
+    }
+    if find_from(std.text.lower(s), "(c)", 0) is .Some(at) {
+        s = s[at + 3 ..].clone()
+    } else if find_from(s, "©", 0) is .Some(at) {
+        let before = trim_vendor_punct(s[0 .. at].trim()).clone()
+        if !before.is_empty() {
+            s = before
+        } else {
+            s = s[at + 2 ..].clone()
+        }
+    }
+    let low2 = std.text.lower(s)
+    if find_from(low2, " by ", 0) is .Some(at) {
+        s = s[at + 4 ..].clone()
+    }
+    let low3 = std.text.lower(s)
+    if find_from(low3, " (www.", 0) is .Some(at) {
+        s = s[0 .. at].clone()
+    } else if find_from(low3, " (http", 0) is .Some(at) {
+        s = s[0 .. at].clone()
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let t = trim_vendor_punct(s.trim()).clone()
+        if t.len() != s.len() {
+            s = t
+            changed = true
+        }
+        if s.starts_with("©") {
+            s = s[2 .. s.len()].clone()
+            changed = true
+        } else if s.starts_with("(c)") || s.starts_with("(C)") {
+            s = s[3 .. s.len()].clone()
+            changed = true
+        }
+        if !s.is_empty() && s.byte(0) >= '0' && s.byte(0) <= '9' {
+            let i: u64 = 0
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                i += 1
+            }
+            if i < s.len() && s.byte(i) == '-' {
+                i += 1
+                while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                    i += 1
+                }
+            }
+            if i < s.len() && s.byte(i) == '+' {
+                i += 1
+            }
+            s = s[i .. s.len()].clone()
+            changed = true
+        }
+    }
+    let low4 = std.text.lower(s)
+    if find_from(low4, "all rights reserved", 0) is .Some(at) {
+        s = s[0 .. at].clone()
+    }
+    if find_from(s, "|", 0) is .Some(at) {
+        s = s[0 .. at].clone()
+    }
+    s = trim_vendor_punct(s.trim()).clone()
+    s = strip_trailing_year(s).trim().clone()
+    s
+}
+
+/// Vendor from a VST3 `moduleinfo.json` (`Factory Info.Vendor`).
+pub fn moduleinfo_vendor(text: str) -> Option<str> {
+    let start = match find_from(text, "\"Factory Info\"", 0) {
+        .Some(i) => i,
+        .None => 0,
+    }
+    let .Some(k) = find_from(text, "\"Vendor\"", start) else { return .None }
+    let .Some(colon) = find_from(text, ":", k) else { return .None }
+    let .Some(q1) = find_from(text, "\"", colon) else { return .None }
+    let .Some(q2) = find_from(text, "\"", q1 + 1) else { return .None }
+    let v = text[q1 + 1 .. q2].trim().clone()
+    if v.is_empty() {
+        .None
+    } else {
+        .Some(v)
+    }
+}
+
+/// Vendor hint from a reverse-DNS `CFBundleIdentifier` (e.g. `com.vendor.plugin` -> `vendor`).
+pub fn vendor_from_identifier(id: str) -> Option<str> {
+    let parts = id.split(".")
+    if parts.len() >= 2 {
+        let first = parts[0].trim()
+        let generic = first == "com" || first == "org" || first == "net" || first == "io"
+        let pick = if generic && parts.len() >= 3 { 1 } else { 0 }
+        let v = parts[pick].trim().clone()
+        if !v.is_empty() {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+priv fn le32(b: [u8], at: u64) -> u64 {
+    (b[at + 3].to_u64() << 24) | (b[at + 2].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at].to_u64()
+}
+
+/// Architecture label from a Mach-O or universal header (`arm64`, `x86_64`, `universal`, ...).
+pub fn arch_from_header(b: [u8]) -> str {
+    if b.len() < 8 {
+        return "unknown"
+    }
+    let m0 = b[0]
+    let m1 = b[1]
+    let m2 = b[2]
+    let m3 = b[3]
+    let has_arm64 = false
+    let has_x86_64 = false
+    let has_other = false
+    if (m0 == 0xca && m1 == 0xfe && m2 == 0xba && m3 == 0xbe)
+        || (m0 == 0xbe && m1 == 0xba && m2 == 0xfe && m3 == 0xca)
+    {
+        let big = m0 == 0xca
+        let n = if big { be32(b, 4) } else { le32(b, 4) }
+        let i: u64 = 0
+        while i < n {
+            let off = 8 + i * 20
+            if off + 4 > b.len() {
+                break
+            }
+            let cpu = if big { be32(b, off) } else { le32(b, off) }
+            if cpu == 0x0100000c {
+                has_arm64 = true
+            } else if cpu == 0x01000007 {
+                has_x86_64 = true
+            } else {
+                has_other = true
+            }
+            i += 1
+        }
+    } else if (m0 == 0xca && m1 == 0xfe && m2 == 0xba && m3 == 0xbf)
+        || (m0 == 0xbf && m1 == 0xba && m2 == 0xfe && m3 == 0xca)
+    {
+        let big = m0 == 0xca
+        let n = if big { be32(b, 4) } else { le32(b, 4) }
+        let i: u64 = 0
+        while i < n {
+            let off = 8 + i * 32
+            if off + 4 > b.len() {
+                break
+            }
+            let cpu = if big { be32(b, off) } else { le32(b, off) }
+            if cpu == 0x0100000c {
+                has_arm64 = true
+            } else if cpu == 0x01000007 {
+                has_x86_64 = true
+            } else {
+                has_other = true
+            }
+            i += 1
+        }
+    } else {
+        let le = (m0 == 0xcf && m1 == 0xfa && m2 == 0xed && m3 == 0xfe)
+            || (m0 == 0xce && m1 == 0xfa && m2 == 0xed && m3 == 0xfe)
+        let be = (m0 == 0xfe && m1 == 0xed && m2 == 0xfa && m3 == 0xcf)
+            || (m0 == 0xfe && m1 == 0xed && m2 == 0xfa && m3 == 0xce)
+        if !le && !be {
+            return "unknown"
+        }
+        let cpu = if le { le32(b, 4) } else { be32(b, 4) }
+        if cpu == 0x0100000c {
+            has_arm64 = true
+        } else if cpu == 0x01000007 {
+            has_x86_64 = true
+        } else {
+            has_other = true
+        }
+    }
+    if has_arm64 && has_x86_64 {
+        "universal"
+    } else if has_arm64 {
+        "arm64"
+    } else if has_x86_64 {
+        "x86_64"
+    } else if has_other {
+        "other"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn macho_arch(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "unknown" }
+    if st.kind != .File || st.len == 0 {
+        return "unknown"
+    }
+    let want = std.num.min(st.len, 4096)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return "unknown" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, want) catch { std.sys.IoError { .. } => return "unknown" }
+    arch_from_header(bytes)
+}
+
+priv fn executable_path(bundle: str, plist: str) -> Option<str> needs { std.sys.Fs } {
+    let macos = std.path.join(std.path.join(bundle, "Contents"), "MacOS")
+    let exe = plist_string(plist, "CFBundleExecutable") ?? ""
+    if !exe.trim().is_empty() {
+        return .Some(std.path.join(macos, exe.trim()))
+    }
+    let entries = std.sys.Fs.list(macos) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if e.kind == .File {
+            return .Some(std.path.join(macos, e.name))
+        }
+    }
+    .None
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn vendor_from_plist(plist: str, bundle: str, format: str) -> str needs { std.sys.Fs } {
+    if audio_component_vendor(plist) is .Some(v) {
+        return v
+    }
+    if plist_string(plist, "NSHumanReadableCopyright") is .Some(raw) {
+        let v = clean_vendor(raw)
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if plist_string(plist, "CFBundleGetInfoString") is .Some(raw) {
+        let v = clean_vendor(raw)
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if format == "VST3" {
+        for rel in ["Contents/Resources/moduleinfo.json", "Contents/moduleinfo.json"] {
+            let p = std.path.join(bundle, rel)
+            if read_optional(p) is .Some(text) {
+                if moduleinfo_vendor(text) is .Some(v) {
+                    return v
+                }
+            }
+        }
+    }
+    if plist_string(plist, "CFBundleIdentifier") is .Some(id) {
+        if vendor_from_identifier(id) is .Some(v) {
+            return v
+        }
+    }
+    "Unknown"
+}
+
+/// Read vendor, version and architecture metadata for one plug-in bundle.
+pub fn inspect_bundle(bundle: str, format: str) -> BundleInfo needs { std.sys.Fs } {
+    let plist_path = std.path.join(std.path.join(bundle, "Contents"), "Info.plist")
+    let plist = read_optional(plist_path) ?? ""
+    let short = plist_string(plist, "CFBundleShortVersionString") ?? ""
+    let version = short.trim().clone()
+    if version.is_empty() {
+        let full = plist_string(plist, "CFBundleVersion") ?? ""
+        version = full.trim().clone()
+    }
+    let vendor = vendor_from_plist(plist, bundle, format)
+    let arch = match executable_path(bundle, plist) {
+        .Some(p) => macho_arch(p),
+        .None => "unknown",
+    }
+    BundleInfo { vendor: vendor, version: version, arch: arch }
+}
+
 /// Scan `roots` for plug-in bundles, sorted largest first.
 pub fn scan(roots: Vec<str>) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let plugins: Vec<Plugin> = []
@@ -97,6 +485,7 @@ pub fn scan(roots: Vec<str>) -> Report needs { std.sys.Fs } fails { std.sys.IoEr
             if format_of(entry.name) is .Some(fmt) {
                 let path = std.path.join(root, entry.name)
                 let (bytes, files) = bundle_stats(path)?
+                let info = inspect_bundle(path, fmt)
                 plugins.push(Plugin {
                     name: entry.name.clone(),
                     format: fmt.clone(),
@@ -104,6 +493,9 @@ pub fn scan(roots: Vec<str>) -> Report needs { std.sys.Fs } fails { std.sys.IoEr
                     files: files,
                     path: path,
                     duplicate: false,
+                    vendor: info.vendor,
+                    version: info.version,
+                    arch: info.arch,
                 })
             }
         }
@@ -161,6 +553,14 @@ priv fn pad_right(s: str, width: u64) -> str {
     out
 }
 
+priv fn or_dash(s: str) -> str {
+    if s.is_empty() {
+        "-"
+    } else {
+        s.clone()
+    }
+}
+
 priv fn row(parts: Vec<str>) -> str {
     let out = std.text.join(parts, "  ")
     out.push("\n")
@@ -172,6 +572,9 @@ pub fn render_table(r: Report) -> str {
     let size_w: u64 = 8
     let files_w: u64 = 5
     let name_w: u64 = 4
+    let vendor_w: u64 = 6
+    let version_w: u64 = 7
+    let arch_w: u64 = 4
     for p in r.plugins {
         let sw = format_mb(p.size_bytes).len()
         if sw > size_w {
@@ -184,12 +587,25 @@ pub fn render_table(r: Report) -> str {
         if p.name.len() > name_w {
             name_w = p.name.len()
         }
+        if p.vendor.len() > vendor_w {
+            vendor_w = p.vendor.len()
+        }
+        let vw = or_dash(p.version).len()
+        if vw > version_w {
+            version_w = vw
+        }
+        if p.arch.len() > arch_w {
+            arch_w = p.arch.len()
+        }
     }
     let out = ""
     out.push(row([
         pad_left("SIZE(MB)", size_w),
         pad_left("FILES", files_w),
         pad_right("FORMAT", 6),
+        pad_right("ARCH", arch_w),
+        pad_right("VERSION", version_w),
+        pad_right("VENDOR", vendor_w),
         pad_right("DUP", 3),
         pad_right("NAME", name_w),
         "PATH",
@@ -200,6 +616,9 @@ pub fn render_table(r: Report) -> str {
             pad_left(format_mb(p.size_bytes), size_w),
             pad_left(std.text.show(p.files), files_w),
             pad_right(p.format, 6),
+            pad_right(p.arch, arch_w),
+            pad_right(or_dash(p.version), version_w),
+            pad_right(p.vendor, vendor_w),
             pad_right(dup, 3),
             pad_right(p.name, name_w),
             p.path.clone(),
