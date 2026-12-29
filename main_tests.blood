@@ -1,0 +1,71 @@
+namespace plugscan
+
+test "classifies bundle extensions" {
+    assert format_of("Serum.component") == .Some("AU")
+    assert format_of("Diva.vst3") == .Some("VST3")
+    assert format_of("Old.vst") == .Some("VST")
+    assert format_of("Pro.aaxplugin") == .Some("AAX")
+    assert format_of("README.txt") == .None
+}
+
+test "formats mebibytes with one decimal" {
+    assert format_mb(0) == "0.0"
+    assert format_mb(1048576) == "1.0"
+    assert format_mb(1572864) == "1.5"
+    assert format_mb(500000) == "0.4"
+}
+
+test "scan sizes bundles and flags duplicate names across roots" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plugscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let sys = std.r#test.TempDir.join(t, "sys")?
+        let user = std.r#test.TempDir.join(t, "user")?
+        let bundle = std.path.join(sys, "A.component")
+        let nested = std.path.join(bundle, "Contents")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.write(std.path.join(nested, "a.bin"), b"hello")?
+        std.sys.Fs.write(std.path.join(bundle, "b.bin"), b"1234567")?
+        std.sys.Fs.make_dir_all(std.path.join(sys, "Ignored.folder"))?
+        let other = std.path.join(user, "A.component")
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.write(std.path.join(other, "x.bin"), b"z")?
+
+        let r = scan([sys, user])?
+        assert r.bundles == 2
+        assert r.total_bytes == 13
+        assert r.duplicate_names == 1
+        assert r.plugins[0].duplicate
+        assert r.plugins[1].duplicate
+        let json = std.json.encode(r)
+        assert json.contains("\"bundles\":2")
+        assert json.contains("\"duplicate\":true")
+    }
+}
+
+test "missing roots are skipped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plugscan-missing")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.join(t, "nope")?
+        let r = scan([root])?
+        assert r.bundles == 0
+        assert r.total_bytes == 0
+        assert render_table(r).contains("total: 0 bundles")
+    }
+}
+
+test "table renders plugins and totals" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("plugscan-table")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.join(t, "Components")?
+        let bundle = std.path.join(root, "Thing.component")
+        std.sys.Fs.make_dir_all(bundle)?
+        std.sys.Fs.write(std.path.join(bundle, "x.bin"), b"1234567890")?
+        let table = render_table(scan([root])?)
+        assert table.contains("Thing.component")
+        assert table.contains("AU")
+        assert table.contains("total: 1 bundles")
+    }
+}

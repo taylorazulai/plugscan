@@ -1,13 +1,230 @@
 namespace plugscan
 
-pub fn greet() -> str {
-    "hello from plugscan\n"
+/// One plug-in bundle found under a scan root.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Plugin {
+    pub name: str,
+    pub format: str,
+    pub size_bytes: u64,
+    pub files: u64,
+    pub path: str,
+    pub duplicate: bool,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Result of scanning a set of plug-in roots.
+@derive(std.Json)
+pub struct Report {
+    pub bundles: u64,
+    pub total_bytes: u64,
+    pub duplicate_names: u64,
+    pub plugins: Vec<Plugin>,
 }
 
-test "greets" {
-    assert greet() == "hello from plugscan\n"
+/// `plugscan [-j] [ROOTS...]`: inventory audio plug-in bundles by size.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "j", help: "Print JSON instead of a table")
+    json: bool,
+    @cli.Command(positional: true, help: "Folders to scan (default: standard macOS audio plug-in folders)")
+    roots: Vec<str>,
+}
+
+/// Classify a bundle directory name by plug-in format.
+pub fn format_of(bundle: str) -> Option<str> {
+    if bundle.ends_with(".component") {
+        return .Some("AU")
+    }
+    if bundle.ends_with(".vst3") {
+        return .Some("VST3")
+    }
+    if bundle.ends_with(".vst") {
+        return .Some("VST")
+    }
+    if bundle.ends_with(".aaxplugin") {
+        return .Some("AAX")
+    }
+    .None
+}
+
+/// Total bytes and file count under `path`; unreadable children contribute zero.
+pub fn bundle_stats(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind == .File {
+        return (st.len, 1)
+    }
+    if st.kind != .Dir {
+        return (0, 0)
+    }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for entry in std.sys.Fs.list(path)? {
+        let child = std.path.join(path, entry.name)
+        let (b, f) = bundle_stats(child) catch { std.sys.IoError { .. } => (0u64, 0u64) }
+        bytes += b
+        files += f
+    }
+    (bytes, files)
+}
+
+/// The standard system and per-user macOS plug-in folders that exist on this machine.
+pub fn default_roots() -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = [
+        "/Library/Audio/Plug-Ins/Components",
+        "/Library/Audio/Plug-Ins/VST3",
+        "/Library/Audio/Plug-Ins/VST",
+        "/Library/Audio/Plug-Ins/Digidesign",
+        "/Library/Application Support/Avid/Audio/Plug-Ins",
+    ]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        roots.push(std.path.join(home, "Library/Audio/Plug-Ins/Components"))
+        roots.push(std.path.join(home, "Library/Audio/Plug-Ins/VST3"))
+        roots.push(std.path.join(home, "Library/Audio/Plug-Ins/VST"))
+    }
+    roots
+}
+
+/// Scan `roots` for plug-in bundles, sorted largest first.
+pub fn scan(roots: Vec<str>) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plugins: Vec<Plugin> = []
+    for root in roots {
+        if !std.sys.Fs.exists(root)? {
+            continue
+        }
+        for entry in std.sys.Fs.list(root)? {
+            if entry.kind != .Dir {
+                continue
+            }
+            if format_of(entry.name) is .Some(fmt) {
+                let path = std.path.join(root, entry.name)
+                let (bytes, files) = bundle_stats(path)?
+                plugins.push(Plugin {
+                    name: entry.name.clone(),
+                    format: fmt.clone(),
+                    size_bytes: bytes,
+                    files: files,
+                    path: path,
+                    duplicate: false,
+                })
+            }
+        }
+    }
+    let counts: Map<str, u64> = Map.new()
+    for p in plugins {
+        let n = (counts.lookup(p.name) ?? 0) + 1
+        counts.insert(p.name.clone(), n)
+    }
+    let duplicate_names: u64 = 0
+    counts.for_each { _name, n => if n > 1 { duplicate_names += 1 } }
+    for p in mut plugins {
+        p.duplicate = (counts.get(p.name) ?? 0) > 1
+    }
+    plugins.sort_by { a, b =>
+        match b.size_bytes.cmp(a.size_bytes) {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    let total_bytes: u64 = 0
+    for p in plugins {
+        total_bytes += p.size_bytes
+    }
+    Report {
+        bundles: plugins.len(),
+        total_bytes: total_bytes,
+        duplicate_names: duplicate_names,
+        plugins: plugins,
+    }
+}
+
+/// `bytes` in mebibytes with one decimal place, e.g. `"1234.5"`.
+pub fn format_mb(bytes: u64) -> str {
+    let whole = bytes / 1048576
+    let frac = ((bytes % 1048576) * 10) / 1048576
+    let out = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    let short = if s.len() < width { width - s.len() } else { 0 }
+    let out = std.text.repeat(" ", short)
+    out.push(s)
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let short = if s.len() < width { width - s.len() } else { 0 }
+    out.push(std.text.repeat(" ", short))
+    out
+}
+
+priv fn row(parts: Vec<str>) -> str {
+    let out = std.text.join(parts, "  ")
+    out.push("\n")
+    out
+}
+
+/// Human-readable inventory table.
+pub fn render_table(r: Report) -> str {
+    let size_w: u64 = 8
+    let files_w: u64 = 5
+    let name_w: u64 = 4
+    for p in r.plugins {
+        let sw = format_mb(p.size_bytes).len()
+        if sw > size_w {
+            size_w = sw
+        }
+        let fw = std.text.show(p.files).len()
+        if fw > files_w {
+            files_w = fw
+        }
+        if p.name.len() > name_w {
+            name_w = p.name.len()
+        }
+    }
+    let out = ""
+    out.push(row([
+        pad_left("SIZE(MB)", size_w),
+        pad_left("FILES", files_w),
+        pad_right("FORMAT", 6),
+        pad_right("DUP", 3),
+        pad_right("NAME", name_w),
+        "PATH",
+    ]))
+    for p in r.plugins {
+        let dup = if p.duplicate { "dup" } else { "-" }
+        out.push(row([
+            pad_left(format_mb(p.size_bytes), size_w),
+            pad_left(std.text.show(p.files), files_w),
+            pad_right(p.format, 6),
+            pad_right(dup, 3),
+            pad_right(p.name, name_w),
+            p.path.clone(),
+        ]))
+    }
+    out.push("\ntotal: ${r.bundles} bundles, ${format_mb(r.total_bytes)} MB, ${r.duplicate_names} duplicate names\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        let json = args.json
+        let roots = if args.roots.len() > 0 { args.roots } else { default_roots() }
+        let report = scan(roots)?
+        if json {
+            let out = std.json.encode(report)
+            out.push("\n")
+            std.sys.Stdio.write_out(out)?
+        } else {
+            std.sys.Stdio.write_out(render_table(report))?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        u => cli.report(u),
+    }
 }
