@@ -8,6 +8,7 @@ Built with [Blood](https://github.com/anomalyco/blood).
 
 - macOS 15 or newer on Apple Silicon (arm64)
 - No runtime or dependencies; the release binary is self-contained (links only `libSystem`)
+- Release binaries are Developer ID signed and notarized by Apple
 
 ## Install (prebuilt)
 
@@ -20,7 +21,6 @@ mkdir -p ~/.local/bin
 curl -fsSL https://github.com/taylorazulai/plugscan/releases/latest/download/plugscan-macos-arm64 \
   -o ~/.local/bin/plugscan
 chmod +x ~/.local/bin/plugscan
-xattr -d com.apple.quarantine ~/.local/bin/plugscan 2>/dev/null || true
 ~/.local/bin/plugscan --tui
 ```
 
@@ -34,12 +34,8 @@ Make sure `~/.local/bin` is on your `PATH` (or move the binary to `/usr/local/bi
    mv ~/Downloads/plugscan-macos-arm64 ~/.local/bin/plugscan
    chmod +x ~/.local/bin/plugscan
    ```
-3. The binary is ad-hoc signed, not notarized. If macOS blocks a browser download, clear the quarantine flag or allow it in System Settings → Privacy & Security:
-   ```sh
-   xattr -d com.apple.quarantine ~/.local/bin/plugscan
-   ```
 
-`SHA256SUMS.txt` is attached to each release if you want to verify downloads.
+Release binaries are signed with a Developer ID and notarized by Apple, so browser downloads pass Gatekeeper without the `xattr` workaround the older ad-hoc `v0.1.0` build needed. `SHA256SUMS.txt` is attached to each release if you want to verify downloads.
 
 ## Usage
 
@@ -77,6 +73,14 @@ blood pkg lock
 blood test
 blood build --release plugscan.main -o plugscan
 ```
+
+To produce a signed and notarized release binary (requires a Developer ID Application certificate and a stored `notarytool` keychain profile):
+
+```sh
+scripts/sign-notarize.sh plugscan
+```
+
+See the script header for `SIGN_IDENTITY` / `NOTARY_PROFILE` overrides.
 
 ## License
 
