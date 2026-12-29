@@ -1,0 +1,357 @@
+namespace plugscan
+
+/// No routed widget messages: the TUI is driven entirely by key events.
+@derive(Copy, std.Eq)
+pub enum Msg { Noop }
+
+/// Full-screen inventory browser state.
+pub struct TuiState {
+    pub plugins: Vec<Plugin>,
+    pub order: Vec<u64>,
+    pub query: str,
+    pub filter_mode: bool,
+    pub sort: u8,
+    pub desc: bool,
+    pub selected: u64,
+    pub offset: u64,
+    pub view_rows: u64,
+    pub bundles: u64,
+    pub total_bytes: u64,
+    pub duplicate_names: u64,
+}
+
+pub fn TuiState.new(move report: Report) -> TuiState {
+    let s = TuiState {
+        plugins: report.plugins,
+        order: Vec.with_capacity<u64>(report.bundles),
+        query: "",
+        filter_mode: false,
+        sort: 0,
+        desc: true,
+        selected: 0,
+        offset: 0,
+        view_rows: 20,
+        bundles: report.bundles,
+        total_bytes: report.total_bytes,
+        duplicate_names: report.duplicate_names,
+    }
+    rebuild(mut s)
+    s
+}
+
+priv fn sort_label(sort: u8) -> str {
+    match sort {
+        0 => "size",
+        1 => "vendor",
+        2 => "name",
+        3 => "format",
+        4 => "arch",
+        _ => "size",
+    }
+}
+
+priv fn sort_key(sort: u8, p: Plugin, q: Plugin) -> std.Ordering {
+    match sort {
+        0 => p.size_bytes.cmp(q.size_bytes),
+        1 => p.vendor.cmp(q.vendor),
+        2 => p.name.cmp(q.name),
+        3 => p.format.cmp(q.format),
+        4 => p.arch.cmp(q.arch),
+        _ => p.size_bytes.cmp(q.size_bytes),
+    }
+}
+
+priv fn reverse_ordering(o: std.Ordering) -> std.Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+/// Recompute the filtered, sorted view of `s.plugins`.
+pub fn rebuild(mut s: TuiState) {
+    let q = std.text.lower(s.query.trim())
+    let out: Vec<u64> = []
+    for i in 0 .. s.plugins.len() {
+        let p = s.plugins[i]
+        let keep = if q.is_empty() {
+            true
+        } else {
+            std.text.lower(p.name).contains(q)
+                || std.text.lower(p.vendor).contains(q)
+                || std.text.lower(p.format).contains(q)
+                || std.text.lower(p.arch).contains(q)
+                || std.text.lower(p.version).contains(q)
+        }
+        if keep {
+            out.push(i)
+        }
+    }
+    let sort = s.sort
+    let desc = s.desc
+    out.sort_by { a, b =>
+        let pa = s.plugins[a]
+        let pb = s.plugins[b]
+        let primary = sort_key(sort, pa, pb)
+        let ord = match primary {
+            .Equal => pa.name.cmp(pb.name),
+            o => o,
+        }
+        if desc { reverse_ordering(ord) } else { ord }
+    }
+    s.order = out
+    s.selected = 0
+    s.offset = 0
+    clamp_view(mut s)
+}
+
+priv fn clamp_view(mut s: TuiState) {
+    let n = s.order.len()
+    if n == 0 {
+        s.selected = 0
+        s.offset = 0
+        return
+    }
+    if s.selected >= n {
+        s.selected = n - 1
+    }
+    let vr = if s.view_rows == 0 { 1u64 } else { s.view_rows }
+    if s.selected < s.offset {
+        s.offset = s.selected
+    } else if s.selected >= s.offset + vr {
+        s.offset = s.selected - vr + 1
+    }
+    let max_off = if n > vr { n - vr } else { 0u64 }
+    if s.offset > max_off {
+        s.offset = max_off
+    }
+}
+
+priv fn move_selection(mut s: TuiState, delta: i64) {
+    let n = s.order.len()
+    if n == 0 {
+        return
+    }
+    let cur = s.selected
+    if delta >= 0 {
+        s.selected = std.num.min(cur + delta.to_u64(), n - 1)
+    } else {
+        s.selected = cur.saturating_sub(delta.unsigned_abs())
+    }
+    clamp_view(mut s)
+}
+
+priv fn fit_cut(s: str, width: u64) -> str {
+    if s.len() <= width {
+        return s.clone()
+    }
+    let at = s.floor_char_boundary(width)
+    s[0 .. at].clone()
+}
+
+priv fn cell_left(s: str, width: u64) -> str {
+    pad_right(fit_cut(s, width), width)
+}
+
+priv fn cell_right(s: str, width: u64) -> str {
+    pad_left(fit_cut(s, width), width)
+}
+
+priv fn tui_row_line(p: Plugin) -> str {
+    let dup = if p.duplicate { "dup" } else { "-" }
+    let parts: Vec<str> = [
+        cell_right(format_mb(p.size_bytes), 9),
+        cell_left(p.format, 6),
+        cell_left(p.arch, 9),
+        cell_left(or_dash(p.version), 14),
+        cell_left(p.vendor, 24),
+        cell_left(dup, 3),
+        cell_left(p.name, 38),
+    ]
+    std.text.join(parts, "  ")
+}
+
+priv fn tui_header_line() -> str {
+    let parts: Vec<str> = [
+        cell_right("SIZE(MB)", 9),
+        cell_left("FORMAT", 6),
+        cell_left("ARCH", 9),
+        cell_left("VERSION", 14),
+        cell_left("VENDOR", 24),
+        cell_left("DUP", 3),
+        cell_left("NAME", 38),
+    ]
+    std.text.join(parts, "  ")
+}
+
+/// Draw one frame from `s` into `v` (also refreshes the cached viewport height).
+pub fn tui_frame(mut s: TuiState, mut v: tui.View<Msg>) {
+    let rows = v.rows.to_u64()
+    s.view_rows = if rows > 6 { rows - 6 } else { 1 }
+    clamp_view(mut s)
+    let th = v.theme()
+    v.col(tui.Box { padding: .all(1), width: .Fill, height: .Fill }) { mut v =>
+        let arrow = if s.desc { "↓" } else { "↑" }
+        let filter_text = if s.filter_mode { "${s.query}▌" } else if s.query.is_empty() { "(none — press /)" } else { "${s.query}" }
+        let status = "plugscan  ${s.order.len()}/${s.bundles} shown  ·  ${format_mb(s.total_bytes)} MB total  ·  sort: ${sort_label(s.sort)} ${arrow}  ·  filter: ${filter_text}"
+        v.text_untrusted(status, .{ bold: true, width: .Fill, height: .fixed(1) })
+        v.text_untrusted(tui_header_line(), .{ dim: true, bold: true, width: .Fill, height: .fixed(1) })
+        if s.order.len() == 0 {
+            v.text_untrusted("No plug-ins match the filter.", .{ dim: true, height: .fixed(1) })
+        } else {
+            let vr = if s.view_rows == 0 { 1u64 } else { s.view_rows }
+            let end = std.num.min(s.offset + vr, s.order.len())
+            for i in s.offset .. end {
+                let p = s.plugins[s.order[i]]
+                let line = tui_row_line(p)
+                let sel = i == s.selected
+                v.text_untrusted(line, .{ bold: sel, reverse: sel, width: .Fill, height: .fixed(1) })
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        if s.order.len() > 0 && s.selected < s.order.len() {
+            let p = s.plugins[s.order[s.selected]]
+            let dup = if p.duplicate { "yes" } else { "no" }
+            let detail = "${p.name}  ·  ${p.vendor}  ·  v${p.version}  ·  ${p.arch}  ·  ${p.format}  ·  ${format_mb(p.size_bytes)} MB  ·  ${p.files} files  ·  dup: ${dup}"
+            v.text_untrusted(detail, .{ bold: true, width: .Fill, height: .fixed(1) })
+            v.text_untrusted(p.path, .{ dim: true, width: .Fill, height: .fixed(1) })
+        } else {
+            v.text_untrusted(" ", .{ height: .fixed(1) })
+            v.text_untrusted(" ", .{ dim: true, height: .fixed(1) })
+        }
+        v.text_untrusted("type to filter: / · ↑↓/jk select · PgUp/PgDn · s size · v vendor · n name · f format · a arch · r reverse · Esc clear/quit · Ctrl-C quit", .{ dim: true, foreground: th.accent.foreground, width: .Fill, height: .fixed(1) })
+    }
+}
+
+pub fn tui_on_msg(mut s: TuiState, _msg: Msg) -> tui.Action {
+    let _ = s
+    .None
+}
+
+/// Handle key input: typing edits the filter in filter mode; normal mode navigates and sorts.
+pub fn tui_on_event(mut s: TuiState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return .Quit
+    }
+    let code: u32 = match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if s.filter_mode {
+                if code == terminal.KEY_ESCAPE {
+                    s.query = ""
+                    s.filter_mode = false
+                    rebuild(mut s)
+                    return .Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    s.filter_mode = false
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE || code == 127 {
+                    let n = s.query.len()
+                    if n > 0 {
+                        let at = s.query.floor_char_boundary(n - 1)
+                        s.query = s.query[0 .. at].clone()
+                        rebuild(mut s)
+                    }
+                    return .Redraw
+                }
+                if mods == 0 && code >= 32 && code < 127 {
+                    let ch = std.text.from_scalar(code)
+                    s.query.push(ch)
+                    rebuild(mut s)
+                }
+                return .Redraw
+            }
+            code
+        }
+        _ => return .None,
+    }
+    let page = if s.view_rows > 1 { s.view_rows - 1 } else { 1 }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if !s.query.is_empty() {
+            s.query = ""
+            rebuild(mut s)
+            return .Redraw
+        }
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) {
+        move_selection(mut s, -1)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
+        move_selection(mut s, 1)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) || tui.matches_chord(tui.chord('u', terminal.MOD_CTRL), ev) {
+        move_selection(mut s, 0 - page.to_i64())
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) || tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev) {
+        move_selection(mut s, page.to_i64())
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) || tui.matches_chord(tui.chord('g', 0), ev) {
+        s.selected = 0
+        clamp_view(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) || tui.matches_chord(tui.chord('G', 0), ev) {
+        s.selected = if s.order.len() > 0 { s.order.len() - 1 } else { 0 }
+        clamp_view(mut s)
+        return .Redraw
+    }
+    if code == '/' {
+        s.filter_mode = true
+        return .Redraw
+    }
+    if code == 'q' {
+        return .Quit
+    }
+    if code == 'r' {
+        s.desc = !s.desc
+        rebuild(mut s)
+        return .Redraw
+    }
+    let next_sort: Option<u8> = match code {
+        's' => .Some(0),
+        'v' => .Some(1),
+        'n' => .Some(2),
+        'f' => .Some(3),
+        'a' => .Some(4),
+        _ => .None,
+    }
+    if next_sort is .Some(k) {
+        if s.sort == k {
+            s.desc = !s.desc
+        } else {
+            s.sort = k
+            s.desc = k == 0
+        }
+        rebuild(mut s)
+        return .Redraw
+    }
+    .None
+}
+
+/// Run the interactive TUI for `report`; returns the process exit code.
+pub fn run_tui(move report: Report) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let config = tui.RunConfig { title: "plugscan" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let state = TuiState.new(move report)
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => tui_frame(mut s, mut v) },
+        { mut s, move msg => tui_on_msg(mut s, msg) },
+        { mut s, ev, _bytes => tui_on_event(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

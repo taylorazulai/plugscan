@@ -30,11 +30,13 @@ pub struct BundleInfo {
     pub arch: str,
 }
 
-/// `plugscan [-j] [ROOTS...]`: inventory audio plug-in bundles by size.
+/// `plugscan [-j | --tui] [ROOTS...]`: inventory audio plug-in bundles by size.
 @derive(cli.Command)
 pub struct Args {
     @cli.Command(short: "j", help: "Print JSON instead of a table")
     json: bool,
+    @cli.Command(short: "t", help: "Browse the inventory in an interactive terminal UI")
+    tui: bool,
     @cli.Command(positional: true, help: "Folders to scan (default: standard macOS audio plug-in folders)")
     roots: Vec<str>,
 }
@@ -628,22 +630,29 @@ pub fn render_table(r: Report) -> str {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    try {
-        let args = cli.parse<Args>(std.os.args())?
-        let json = args.json
-        let roots = if args.roots.len() > 0 { args.roots } else { default_roots() }
-        let report = scan(roots)?
-        if json {
-            let out = std.json.encode(report)
-            out.push("\n")
-            std.sys.Stdio.write_out(out)?
-        } else {
-            std.sys.Stdio.write_out(render_table(report))?
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        try {
+            let args = cli.parse<Args>(std.os.args())?
+            let json = args.json
+            let tui = args.tui
+            let roots = if args.roots.len() > 0 { args.roots } else { default_roots() }
+            let report = scan(roots)?
+            if tui {
+                run_tui(move report)
+            } else {
+                if json {
+                    let out = std.json.encode(report)
+                    out.push("\n")
+                    std.sys.Stdio.write_out(out)?
+                } else {
+                    std.sys.Stdio.write_out(render_table(report))?
+                }
+                0
+            }
+        } catch {
+            std.sys.IoError { .. } => 1,
+            u => cli.report(u),
         }
-        0
-    } catch {
-        std.sys.IoError { .. } => 1,
-        u => cli.report(u),
     }
 }

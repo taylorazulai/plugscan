@@ -1,0 +1,86 @@
+namespace plugscan
+
+priv fn fixture(name: str, format: str, vendor: str, version: str, arch: str, mb: u64) -> Plugin {
+    Plugin {
+        name: name.clone(),
+        format: format.clone(),
+        size_bytes: mb * 1048576,
+        files: 10,
+        path: "/Library/Audio/Plug-Ins/${format}/${name}",
+        duplicate: false,
+        vendor: vendor.clone(),
+        version: version.clone(),
+        arch: arch.clone(),
+    }
+}
+
+priv fn fixture_report() -> Report {
+    let plugins: Vec<Plugin> = [
+        fixture("Fresh Air.component", "AU", "Slate Digital", "1.1.7", "universal", 50),
+        fixture("Kontakt 8.vst3", "VST3", "Native Instruments", "8.14.1", "universal", 300),
+        fixture("Serum.vst3", "VST3", "Xfer Records", "2.0.0", "arm64", 100),
+    ]
+    Report {
+        bundles: 3,
+        total_bytes: 450 * 1048576,
+        duplicate_names: 0,
+        plugins: plugins,
+    }
+}
+
+priv fn key_ev(code: u32) -> terminal.Event {
+    terminal.Event.Key { code: code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+test "tui draws sorted rows, selection detail, and totals" {
+    let s = TuiState.new(move fixture_report())
+    assert s.order.len() == 3
+    assert s.plugins[s.order[0]].name == "Kontakt 8.vst3"
+    let app = tui.TestApp.new<Msg>(110, 20)
+    app.draw { mut v => tui_frame(mut s, mut v) }
+    assert app.contains("Kontakt 8.vst3")
+    assert app.contains("Native Instruments")
+    assert app.contains("3/3 shown")
+    assert app.contains("SIZE(MB)")
+}
+
+test "tui filter sorts and navigation update state" {
+    let s = TuiState.new(move fixture_report())
+    assert tui_on_event(mut s, key_ev('/')) == .Redraw
+    assert s.filter_mode
+    for ch in "xfer".chars() {
+        let _ = tui_on_event(mut s, key_ev(ch))
+    }
+    assert s.order.len() == 1
+    assert s.plugins[s.order[0]].name == "Serum.vst3"
+    // Enter leaves filter mode but keeps query.
+    assert tui_on_event(mut s, key_ev(terminal.KEY_ENTER)) == .Redraw
+    assert !s.filter_mode && s.query == "xfer"
+    // Esc clears the filter.
+    assert tui_on_event(mut s, key_ev(terminal.KEY_ESCAPE)) == .Redraw
+    assert s.query == ""
+    assert s.order.len() == 3
+    // 'n' sorts by name ascending; 'r' reverses.
+    let _ = tui_on_event(mut s, key_ev('n'))
+    assert s.plugins[s.order[0]].name == "Fresh Air.component"
+    let _ = tui_on_event(mut s, key_ev('r'))
+    assert s.plugins[s.order[0]].name == "Serum.vst3"
+    // Down arrow moves selection and Esc on empty query quits.
+    let _ = tui_on_event(mut s, key_ev(terminal.KEY_DOWN))
+    assert s.selected == 1
+    let _ = tui_on_event(mut s, key_ev(terminal.KEY_END))
+    assert s.selected == 2
+    assert tui_on_event(mut s, key_ev(terminal.KEY_ESCAPE)) == .Quit
+}
+
+test "tui backspace edits filter query" {
+    let s = TuiState.new(move fixture_report())
+    let _ = tui_on_event(mut s, key_ev('/'))
+    for ch in "xyz".chars() {
+        let _ = tui_on_event(mut s, key_ev(ch))
+    }
+    assert s.order.len() == 0
+    let _ = tui_on_event(mut s, key_ev(terminal.KEY_BACKSPACE))
+    assert s.query == "xy"
+    assert s.order.len() == 0
+}
