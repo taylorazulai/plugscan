@@ -80,7 +80,9 @@ To produce a signed and notarized release binary (requires a Developer ID Applic
 scripts/sign-notarize.sh plugscan
 ```
 
-See the script header for `SIGN_IDENTITY` / `NOTARY_PROFILE` overrides.
+The script discovers the single installed Developer ID Application identity automatically; if more than one is installed, pass `SIGN_IDENTITY`. `NOTARY_PROFILE` overrides the keychain profile (default `plugscan-notary`).
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests the code, builds the release binary, imports the Developer ID certificate from GitHub Actions secrets into a temporary keychain, discovers the imported identity dynamically, signs and notarizes the binary, verifies it with Apple's Gatekeeper, and publishes the release. The job uses the `release` environment; its secrets are `APPLE_CERT_P12_BASE64`, `APPLE_CERT_P12_PASSWORD`, `ASC_API_KEY_P8_BASE64`, `ASC_KEY_ID`, and `ASC_ISSUER_ID`.
 
 ## License
 
